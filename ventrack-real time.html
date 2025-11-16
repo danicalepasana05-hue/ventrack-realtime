@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VenTrack: BSAIS 3 Transaction Monitor</title>
+    <!-- Load Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #f7f9fc; }
+        .input-field:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.5); outline: none; }
+    </style>
+</head>
+<body class="p-4 sm:p-8 min-h-screen">
+
+    <!-- Firebase Imports (NOTE: Authentication is now bypassed for local mode) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        // Removed Auth imports
+        import { getFirestore, collection, addDoc, onSnapshot, query, orderBy, serverTimestamp, where, setDoc, doc, getDocs } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- GLOBAL SETUP ---
+        setLogLevel('Debug');
+        
+        window.firebaseApp = null;
+        window.db = null;
+        window.auth = null;
+        window.userId = null;
+        window.transactionsRef = null;
+        window.isAuthReady = false;
+        
+        // ==========================================================
+        // *** START LOCAL ANDROID FIX: HARDCODED CONFIGURATION ***
+        // These are placeholders to enable the app without a network connection.
+        // Data will NOT be saved to the cloud.
+        const FIREBASE_CONFIG = {
+            apiKey: "YOUR_API_KEY_HERE_PLACEHOLDER",
+            projectId: "ventrack-bsais3-project-placeholder", 
+            // Removed other keys for simplicity
+        };
+        
+        const appId = FIREBASE_CONFIG.projectId;
+        const firebaseConfig = FIREBASE_CONFIG;
+        const IS_PLACEHOLDER = true; // Hardcoded to true for this local version
+        // ==========================================================
+
+        // 1. Initialize Firebase (This part will succeed with placeholders)
+        if (Object.keys(firebaseConfig).length > 0) {
+            window.firebaseApp = initializeApp(firebaseConfig);
+            window.db = getFirestore(window.firebaseApp);
+        } else {
+             document.addEventListener('DOMContentLoaded', () => {
+                 const recordButton = document.getElementById('record-button');
+                 recordButton.textContent = 'CRITICAL ERROR: Initialization Failed'; 
+                 recordButton.classList.add('bg-red-500');
+                 recordButton.disabled = true;
+             });
+        }
+        
+        // 2. Simulate Authentication success for local mode
+        function simulateAuthSuccess() {
+            const recordButton = document.getElementById('record-button');
+            
+            // Generate a random ID to act as the user's ID
+            window.userId = 'LOCAL_USER_' + Math.random().toString(16).slice(2); 
+            
+            // Set up a dummy transactions reference path (won't connect, but prevents errors)
+            window.transactionsRef = {}; 
+            
+            document.getElementById('auth-status').innerHTML = 
+                `<span class="font-bold text-red-700">LOCAL TEST MODE:</span> All data is local.`;
+            
+            window.isAuthReady = true;
+            
+            // Enable button
+            recordButton.disabled = false;
+            recordButton.classList.remove('opacity-50', 'cursor-not-allowed', 'bg-blue-500', 'bg-red-500');
+            recordButton.classList.add('bg-blue-600', 'hover:bg-blue-700');
+            recordButton.textContent = 'Record Transaction (LOCAL MODE)';
+            
+            // Since there's no real data, we just skip loading transactions
+            window.loadTransactions(); 
+        }
+
+        // Expose Firebase functions to the global scope for use in the main script block
+        window.getFirestore = getFirestore;
+        window.collection = collection;
+        window.addDoc = addDoc;
+        window.onSnapshot = onSnapshot;
+        window.query = query;
+        window.orderBy = orderBy;
+        window.serverTimestamp = serverTimestamp;
+
+        // Run the simulation immediately after initialization
+        if (window.db) {
+            simulateAuthSuccess();
+        }
+    </script>
+    
+    <div class="max-w-5xl mx-auto bg-white shadow-2xl rounded-2xl p-6 sm:p-10">
+        
+        <!-- ANTI-PLAGIARISM HEADER / WATERMARK -->
+        <header class="text-center mb-6 p-4 border-2 border-red-500 bg-red-50 rounded-xl shadow-inner">
+            <h1 class="text-2xl font-extrabold text-red-800">VenTrack: Sales Monitoring for Campus Innovators of BSAIS 3</h1>
+            <p class="text-sm mt-1 text-red-700 font-semibold">Original Work by: VenTrack Group (BSAIS 3)</p>
+            <p class="text-xs mt-2 text-gray-600">
+                <span class="font-bold">Unique Watermark:</span> VTRACK_ORIGINAL_BSAIS3_2025 | 
+                <span class="text-red-500 font-bold">Warning:</span> Anti-Plagiarism Measures Active.
+            </p>
+            <p id="auth-status" class="text-xs mt-1 text-blue-600 font-mono">Authenticating...</p>
+        </header>
+
+        <!-- Main Menu / Controls -->
+        <div class="flex flex-col sm:flex-row gap-4 mb-8">
+            <button id="add-trans-btn" onclick="toggleView('transaction')" class="w-full sm:w-1/3 py-3 px-4 rounded-xl text-white font-bold transition duration-200 bg-blue-600 hover:bg-blue-700 shadow-lg">
+                1. Add Transaction
+            </button>
+            <button id="summary-btn" onclick="toggleView('summary')" class="w-full sm:w-1/3 py-3 px-4 rounded-xl text-white font-bold transition duration-200 bg-green-600 hover:bg-green-700 shadow-lg">
+                2. Generate Summaries
+            </button>
+            <button id="data-btn" onclick="toggleView('data')" class="w-full sm:w-1/3 py-3 px-4 rounded-xl text-white font-bold transition duration-200 bg-gray-600 hover:bg-gray-700 shadow-lg">
+                3. View All Data
+            </button>
+        </div>
+
+        <!-- Section 1: Add Transaction -->
+        <section id="transaction-view" class="view-section space-y-4">
+            <h2 class="text-2xl font-semibold text-gray-700 border-b pb-2">Add New Transaction</h2>
+            <form id="transaction-form" onsubmit="event.preventDefault(); addTransaction();" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                
+                <div>
+                    <label for="date" class="block text-sm font-medium text-gray-700">Date (YYYY-MM-DD)</label>
+                    <input type="date" id="date" required class="input-field w-full px-3 py-2 border border-gray-300 rounded-lg text-gray-800">
+                </div>
+                
+                <div>
+                    <label for="item" class="block text-sm font-medium text-gray-700">Item Name (e.g., Rice meals, Drinks)</label>
+                    <input type="text" id="item" required class="input-field w-full px-3 py-2 border border-gray-300 rounded-lg text-gray-800">
+                </div>
+
+                <div>
+                    <label for="quantity" class="block text-sm font-medium text-gray-700">Quantity Sold</label>
+                    <input type="number" id="quantity" min="1" step="1" required placeholder="0" class="input-field w-full px-3 py-2 border border-gray-300 rounded-lg text-right text-gray-800">
+                </div>
+
+                <div>
+                    <label for="price" class="block text-sm font-medium text-gray-700">Price Per Unit (P)</label>
+                    <input type="number" id="price" min="0.01" step="0.01" required placeholder="0.00" class="input-field w-full px-3 py-2 border border-gray-300 rounded-lg text-right text-gray-800">
+                </div>
+                
+                <!-- Authentication state is handled dynamically in the script -->
+                <button type="submit" id="record-button" disabled class="md:col-span-2 bg-blue-500 text-white font-bold py-3 px-4 rounded-xl transition duration-200 opacity-50 cursor-not-allowed">
+                    Authenticating... Please Wait
+                </button>
+            </form>
+        </section>
+
+        <!-- Section 2: Summary View -->
+        <section id="summary-view" class="view-section hidden space-y-6">
+            <h2 class="text-2xl font-semibold text-gray-700 border-b pb-2">Sales Summaries (Daily, Weekly, Monthly)</h2>
+            
+            <div id="summary-output" class="space-y-6">
+                <p class="text-gray-500 italic p-4 bg-gray-100 rounded-xl border-2 border-dashed border-gray-300">Generate summaries after adding transactions.</p>
+            </div>
+
+            <div class="flex flex-col sm:flex-row space-y-4 sm:space-y-0 sm:space-x-4">
+                 <button type="button" onclick="copySummaryToClipboard()" class="w-full sm:w-1/2 py-3 px-4 rounded-xl text-white font-bold transition duration-200 shadow-md bg-yellow-600 hover:bg-yellow-700">
+                    Copy Summary to Share
+                </button>
+                <button type="button" onclick="exportTransactionData()" class="w-full sm:w-1/2 py-3 px-4 rounded-xl text-white font-bold transition duration-200 shadow-md bg-green-600 hover:bg-green-700">
+                    Download All Data (CSV)
+                </button>
+            </div>
+        </section>
+
+        <!-- Section 3: All Data View -->
+        <section id="data-view" class="view-section hidden space-y-4">
+            <h2 class="text-2xl font-semibold text-gray-700 border-b pb-2">All Transactions</h2>
+            <div class="overflow-x-auto rounded-xl shadow-lg">
+                <table class="min-w-full bg-white">
+                    <thead class="bg-gray-700 text-white">
+                        <tr>
+                            <th class="py-3 px-4 text-left text-sm">Date</th>
+                            <th class="py-3 px-4 text-left text-sm">Item</th>
+                            <th class="py-3 px-4 text-right text-sm">Qty</th>
+                            <th class="py-3 px-4 text-right text-sm">Price/Unit (P)</th>
+                            <th class="py-3 px-4 text-right text-sm">Amount (P)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="transactions-body" class="divide-y divide-gray-200">
+                        <!-- Transactions will be loaded here -->
+                    </tbody>
+                </table>
+            </div>
+            <div id="no-data-msg" class="text-center p-4 text-gray-500 italic hidden border border-gray-200 rounded-xl">No transactions recorded yet.</div>
+        </section>
+
+        <!-- Message Box/Toast -->
+        <div id="message-box" class="fixed bottom-4 right-4 bg-gray-800 text-white p-3 rounded-lg shadow-xl hidden transition-opacity duration-300 z-50"></div>
+
+    </div>
+
+    <script>
+        // DOM Elements
+        const MESSAGE_BOX = document.getElementById('message-box');
+        const TRANSACTIONS_BODY = document.getElementById('transactions-body');
+        const NO_DATA_MSG = document.getElementById('no-data-msg');
+        const SUMMARY_OUTPUT = document.getElementById('summary-output');
+        
+        // Global Data Storage
+        let allTransactions = []; // Stores the raw transaction objects
+
+        // --- UTILITY FUNCTIONS ---
+
+        /**
+         * Utility function to show a temporary message (replaces alert()).
+         */
+        function showMessage(message, type = 'success') {
+            MESSAGE_BOX.textContent = message;
+            MESSAGE_BOX.className = 'fixed bottom-4 right-4 p-3 rounded-lg shadow-xl transition-opacity duration-300 z-50';
+            
+            if (type === 'error') {
+                MESSAGE_BOX.classList.add('bg-red-600', 'text-white');
+            } else {
+                MESSAGE_BOX.classList.add('bg-gray-800', 'text-white');
+            }
+
+            MESSAGE_BOX.classList.remove('hidden');
+            MESSAGE_BOX.classList.add('opacity-100');
+            setTimeout(() => {
+                MESSAGE_BOX.classList.remove('opacity-100');
+                MESSAGE_BOX.classList.add('hidden');
+            }, 3000);
+        }
+
+        /**
+         * Toggles the visible section of the application.
+         */
+        function toggleView(viewId) {
+            document.querySelectorAll('.view-section').forEach(section => {
+                section.classList.add('hidden');
+            });
+            document.getElementById(`${viewId}-view`).classList.remove('hidden');
+            
+            // Re-generate summaries if the summary view is opened
+            if (viewId === 'summary') {
+                generateSummaries();
+            }
+        }
+
+        // --- DATE UTILITIES (FOR SUMMARIES) ---
+
+        /**
+         * Calculates the Monday of the week for a given date (for weekly key).
+         */
+        function getWeekStart(date) {
+            const d = new Date(date);
+            // Get day of week: 0=Sun, 1=Mon, ..., 6=Sat
+            let day = d.getDay();
+            // Adjust to Monday (1)
+            let diff = d.getDate() - day + (day === 0 ? -6 : 1);
+            d.setDate(diff);
+            return d.toISOString().split('T')[0];
+        }
+
+        /**
+         * Formats a date to YYYY-MM (for monthly key).
+         */
+        function getMonthKey(date) {
+            return date.substring(0, 7); // YYYY-MM
+        }
+        
+        // --- LOCAL TRANSACTION LOGIC (NO FIRESTORE CALLS) ---
+
+        /**
+         * Adds a new transaction. In local mode, this pushes to the local array.
+         */
+        async function addTransaction() {
+            if (!window.isAuthReady) {
+                showMessage("App not fully initialized. Please wait a moment.", 'error');
+                return;
+            }
+            
+            const dateInput = document.getElementById('date').value;
+            const item = document.getElementById('item').value.trim();
+            const quantityStr = document.getElementById('quantity').value.trim();
+            const priceStr = document.getElementById('price').value.trim();
+
+            const quantity = parseInt(quantityStr);
+            const pricePerUnit = parseFloat(priceStr);
+
+            if (!dateInput || !item || isNaN(quantity) || quantity <= 0 || isNaN(pricePerUnit) || pricePerUnit < 0) {
+                showMessage("Invalid input: Please ensure all fields are correctly entered.", 'error');
+                return;
+            }
+            
+            const amount = quantity * pricePerUnit;
+
+            const transaction = {
+                date: dateInput,
+                item: item,
+                quantity: quantity,
+                pricePerUnit: pricePerUnit,
+                amount: parseFloat(amount.toFixed(2)),
+                timestamp: new Date().toISOString() // Local timestamp
+            };
+
+            // Add to local array and re-render
+            allTransactions.unshift(transaction); // Add to the beginning to simulate desc order
+            showMessage(`Transaction added locally! Total: P${amount.toFixed(2)}`, 'success');
+            document.getElementById('transaction-form').reset();
+            
+            const today = new Date().toISOString().split('T')[0];
+            document.getElementById('date').value = today;
+
+            // Re-load and re-render data immediately
+            window.loadTransactions();
+        }
+
+        /**
+         * Loads transactions from the local array in real-time.
+         */
+        window.loadTransactions = function() {
+            // Render transactions from local array
+            TRANSACTIONS_BODY.innerHTML = '';
+
+            allTransactions.forEach((data) => {
+                const row = TRANSACTIONS_BODY.insertRow();
+                row.className = 'hover:bg-gray-50 transition-colors duration-150 text-sm';
+
+                row.insertCell().textContent = data.date;
+                row.cells[0].className = 'py-2 px-4 whitespace-nowrap';
+                
+                row.insertCell().textContent = data.item;
+                row.cells[1].className = 'py-2 px-4';
+                
+                row.insertCell().textContent = data.quantity;
+                row.cells[2].className = 'py-2 px-4 text-right';
+
+                row.insertCell().textContent = data.pricePerUnit ? data.pricePerUnit.toFixed(2) : '0.00';
+                row.cells[3].className = 'py-2 px-4 text-right';
+
+                row.insertCell().textContent = data.amount ? data.amount.toFixed(2) : '0.00';
+                row.cells[4].className = 'py-2 px-4 text-right font-semibold text-blue-700';
+            });
+
+            if (allTransactions.length === 0) {
+                NO_DATA_MSG.classList.remove('hidden');
+            } else {
+                NO_DATA_MSG.classList.add('hidden');
+            }
+            
+            // Re-generate summaries if the summary view is open
+            if (!document.getElementById('summary-view').classList.contains('hidden')) {
+                generateSummaries();
+            }
+        };
+
+        // --- SUMMARY LOGIC ---
+
+        /**
+         * Generates and displays daily, weekly, and monthly sales summaries.
+         */
+        function generateSummaries() {
+            if (allTransactions.length === 0) {
+                SUMMARY_OUTPUT.innerHTML = '<p class="text-gray-500 italic p-4 bg-gray-100 rounded-xl border-2 border-dashed border-gray-300">No transactions to summarize. Please add data first.</p>';
+                return;
+            }
+
+            const summaries = {
+                daily: {},
+                weekly: {},
+                monthly: {}
+            };
+            
+            // Helper function to initialize group structure
+            const initGroup = () => ({ 
+                totalSales: 0, 
+                itemQuantity: {} 
+            });
+
+            allTransactions.forEach(trans => {
+                const date = trans.date;
+                const weekKey = getWeekStart(date);
+                const monthKey = getMonthKey(date);
+
+                // Daily
+                if (!summaries.daily[date]) summaries.daily[date] = initGroup();
+                summaries.daily[date].totalSales += trans.amount;
+                summaries.daily[date].itemQuantity[trans.item] = (summaries.daily[date].itemQuantity[trans.item] || 0) + trans.quantity;
+
+                // Weekly
+                if (!summaries.weekly[weekKey]) summaries.weekly[weekKey] = initGroup();
+                summaries.weekly[weekKey].totalSales += trans.amount;
+                summaries.weekly[weekKey].itemQuantity[trans.item] = (summaries.weekly[weekKey].itemQuantity[trans.item] || 0) + trans.quantity;
+
+                // Monthly
+                if (!summaries.monthly[monthKey]) summaries.monthly[monthKey] = initGroup();
+                summaries.monthly[monthKey].totalSales += trans.amount;
+                summaries.monthly[monthKey].itemQuantity[trans.item] = (summaries.monthly[monthKey].itemQuantity[trans.item] || 0) + trans.quantity;
+            });
+
+            // --- RENDER OUTPUT ---
+            let html = '';
+            
+            // Function to render a single summary level
+            const renderSummary = (title, data) => {
+                let sectionHtml = `<div class="bg-white p-5 rounded-xl shadow-lg border-t-4 border-blue-500">
+                    <h3 class="text-xl font-bold mb-3 text-blue-800">${title} Sales Summaries</h3>`;
+                
+                if (Object.keys(data).length === 0) {
+                     sectionHtml += `<p class="text-gray-500 italic">No data in this period.</p>`;
+                } else {
+                    Object.keys(data).sort().reverse().forEach(key => { // Reverse to show latest first
+                        const summary = data[key];
+                        
+                        // Calculate top 3 items
+                        const topItems = Object.entries(summary.itemQuantity)
+                            .sort(([, a], [, b]) => b - a)
+                            .slice(0, 3)
+                            .map(([item, qty]) => `<span class="font-medium text-gray-800">${item}</span>: ${qty} units`)
+                            .join(', ');
+
+                        // Format Key title
+                        const formattedKey = title === 'Daily' ? key : 
+                                             title === 'Weekly' ? `Week starting ${key}` : 
+                                             new Date(key + '-01').toLocaleString('en-US', { year: 'numeric', month: 'long' });
+
+                        sectionHtml += `<div class="p-3 my-2 border-l-4 border-green-400 bg-green-50 rounded-md">
+                            <p class="font-semibold text-lg text-gray-700">${formattedKey}</p>
+                            <p class="text-green-700 font-bold text-xl">Total Sales: P${summary.totalSales.toFixed(2)}</p>
+                            <p class="text-sm text-gray-600">Top Items: ${topItems || 'N/A'}</p>
+                        </div>`;
+                    });
+                }
+                sectionHtml += `</div>`;
+                return sectionHtml;
+            };
+
+            html += renderSummary('Daily', summaries.daily);
+            html += renderSummary('Weekly', summaries.weekly);
+            html += renderSummary('Monthly', summaries.monthly);
+            
+            SUMMARY_OUTPUT.innerHTML = html;
+        }
+
+        /**
+         * Converts the current summary data into a string format suitable for copying.
+         */
+        function prepareSummaryText() {
+            // ... (summary logic for text output remains the same)
+            if (allTransactions.length === 0) {
+                return "No data available to generate a summary.";
+            }
+
+            // Re-run summary logic to get the latest data structure
+            const summaries = {};
+            const initGroup = () => ({ totalSales: 0, itemQuantity: {} });
+
+            allTransactions.forEach(trans => {
+                const date = trans.date;
+                const weekKey = getWeekStart(date);
+                const monthKey = getMonthKey(date);
+                
+                if (!summaries.daily) summaries.daily = {};
+                if (!summaries.weekly) summaries.weekly = {};
+                if (!summaries.monthly) summaries.monthly = {};
+
+                if (!summaries.daily[date]) summaries.daily[date] = initGroup();
+                summaries.daily[date].totalSales += trans.amount;
+                summaries.daily[date].itemQuantity[trans.item] = (summaries.daily[date].itemQuantity[trans.item] || 0) + trans.quantity;
+
+                if (!summaries.weekly[weekKey]) summaries.weekly[weekKey] = initGroup();
+                summaries.weekly[weekKey].totalSales += trans.amount;
+                summaries.weekly[weekKey].itemQuantity[trans.item] = (summaries.weekly[weekKey].itemQuantity[trans.item] || 0) + trans.quantity;
+
+                if (!summaries.monthly[monthKey]) summaries.monthly[monthKey] = initGroup();
+                summaries.monthly[monthKey].totalSales += trans.amount;
+                summaries.monthly[monthKey].itemQuantity[trans.item] = (summaries.monthly[monthKey].itemQuantity[trans.item] || 0) + trans.quantity;
+            });
+
+            let text = "--- VenTrack Sales Summary Report (BSAIS 3 Original) ---\n";
+            text += `Watermark: VTRACK_ORIGINAL_BSAIS3_2025\n`;
+            text += `MODE: LOCAL TEST MODE - Data is NOT saved.\n\n`;
+
+            const formatSection = (title, data) => {
+                let sectionText = `== ${title.toUpperCase()} SALES SUMMARY ==\n`;
+                // Sort keys reverse (latest first)
+                Object.keys(data).sort().reverse().forEach(key => {
+                    const summary = data[key];
+                    const topItems = Object.entries(summary.itemQuantity)
+                        .sort(([, a], [, b]) => b - a)
+                        .slice(0, 3)
+                        .map(([item, qty]) => `${item}: ${qty} units`)
+                        .join('; ');
+                    
+                    const formattedKey = title === 'Daily' ? key : 
+                                         title === 'Weekly' ? `Week starting ${key}` : 
+                                         new Date(key + '-01').toLocaleString('en-US', { year: 'numeric', month: 'long' });
+
+                    sectionText += `\n[${formattedKey}]\n`;
+                    sectionText += `Total Sales: P${summary.totalSales.toFixed(2)}\n`;
+                    sectionText += `Top Items: ${topItems || 'N/A'}\n`;
+                });
+                return sectionText + '\n';
+            };
+
+            if (summaries.daily) text += formatSection('Daily', summaries.daily);
+            if (summaries.weekly) text += formatSection('Weekly', summaries.weekly);
+            if (summaries.monthly) text += formatSection('Monthly', summaries.monthly);
+            
+            return text;
+        }
+
+        /**
+         * Copies the formatted summary text to the clipboard.
+         */
+        function copySummaryToClipboard() {
+            const summaryText = prepareSummaryText();
+            if (summaryText === "No data available to generate a summary.") {
+                showMessage(summaryText, 'error');
+                return;
+            }
+
+            try {
+                const textarea = document.createElement('textarea');
+                textarea.value = summaryText;
+                textarea.style.position = 'fixed'; 
+                textarea.style.opacity = 0; // Hide the textarea
+                document.body.appendChild(textarea);
+                textarea.select();
+                document.execCommand('copy');
+                document.body.removeChild(textarea);
+                showMessage("Summary copied to clipboard! Paste it into your report.", 'success');
+            } catch (err) {
+                console.error("Copy failed:", err);
+                showMessage("Failed to copy data. Try selecting the text in the summary view.", 'error');
+            }
+        }
+        
+        /**
+         * Converts the transaction array into a CSV string.
+         * @param {Array<Object>} data The array of transaction objects.
+         * @returns {string} CSV formatted data.
+         */
+        function convertToCSV(data) {
+            const headers = ["Date", "Item", "Quantity", "Price Per Unit (P)", "Total Amount (P)", "Timestamp"];
+            const csvRows = [];
+            
+            // Add Header Row
+            csvRows.push(headers.join(','));
+
+            // Add Data Rows
+            for (const transaction of data) {
+                const values = [
+                    `"${transaction.date}"`,
+                    `"${transaction.item.replace(/"/g, '""')}"`, // Handle quotes in item name
+                    transaction.quantity,
+                    transaction.pricePerUnit ? transaction.pricePerUnit.toFixed(2) : '0.00',
+                    transaction.amount ? transaction.amount.toFixed(2) : '0.00',
+                    `"${transaction.timestamp}"`
+                ];
+                csvRows.push(values.join(','));
+            }
+
+            return csvRows.join('\n');
+        }
+
+        /**
+         * Exports all transaction data as a CSV file (ready for MS Excel).
+         */
+        function exportTransactionData() {
+            if (allTransactions.length === 0) {
+                showMessage("No transaction data to export.", 'error');
+                return;
+            }
+
+            const csvData = convertToCSV(allTransactions);
+
+            // Create a Blob with the CSV data and correct MIME type
+            const blob = new Blob([csvData], { type: 'text/csv;charset=utf-8;' });
+            const link = document.createElement("a");
+            
+            if (link.download !== undefined) { 
+                const url = URL.createObjectURL(blob);
+                link.setAttribute("href", url);
+                link.setAttribute("download", "ventrack_all_transactions.csv");
+                link.style.visibility = 'hidden';
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                showMessage("All transaction data downloaded as CSV (Excel compatible)!", 'success');
+            } else {
+                showMessage("Your browser does not support automatic downloads. Please copy the data manually.", 'error');
+            }
+        }
+
+        // Set initial view and date on window load
+        window.onload = () => {
+             // Default view: Add Transaction
+            document.getElementById('summary-view').classList.add('hidden');
+            document.getElementById('data-view').classList.add('hidden');
+            document.getElementById('transaction-view').classList.remove('hidden');
+
+            // Set today's date as default in the input
+            const today = new Date().toISOString().split('T')[0];
+            document.getElementById('date').value = today;
+        };
+    </script>
+</body>
+</html>
+
+
+
